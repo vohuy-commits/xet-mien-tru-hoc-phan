@@ -105,7 +105,7 @@ class EmailConfig:
             smtp_host=_read_secret("SMTP_HOST", "smtp.gmail.com").strip(),
             smtp_port=int(port_raw) if port_raw.isdigit() else 587,
             smtp_email=smtp_email,
-            smtp_app_password=_read_secret("SMTP_APP_PASSWORD", "").strip(),
+            smtp_app_password=_read_secret("SMTP_APP_PASSWORD", "").replace(" ", "").strip(),
             admin_notify_email=admin_email,
         )
 
