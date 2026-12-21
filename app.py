@@ -5,14 +5,19 @@ Mọi cấu hình xử lý (API / Local Server, tiền xử lý ảnh, quy chế
 """
 from __future__ import annotations
 
+import base64
 import logging
+from pathlib import Path
 from typing import Optional
 
 import fitz  # PyMuPDF
 import pandas as pd
 import streamlit as st
+from PIL import Image
 
 logger = logging.getLogger(__name__)
+
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo_dla.png"
 
 from core.ai_providers.base import APIQuotaExceededError, is_quota_error
 from core.config import AIConfig, DEFAULT_CURRICULUM_PDF_DIR, EmailConfig, get_admin_password
@@ -39,7 +44,8 @@ from core.vision.extractor import ExtractionOutput, extract_transcript_from_imag
 from core.vision.preprocessor import PreprocessOptions
 
 st.set_page_config(
-    page_title="Hệ thống xét miễn trừ học phần",
+    page_title="Trường Đại học Kinh tế Công nghiệp Long An — Xét miễn trừ học phần",
+    page_icon=Image.open(LOGO_PATH) if LOGO_PATH.exists() else None,
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -98,25 +104,37 @@ def _inject_portal_css() -> None:
             border: 1px solid #E2E8F0;
             border-top: 3px solid #1B365D;
             border-radius: 6px;
-            padding: 1rem 1.4rem;
+            padding: 0.9rem 1.35rem;
             margin-bottom: 1.1rem;
             display: flex;
-            justify-content: space-between;
             align-items: center;
-            flex-wrap: wrap;
-            gap: 0.75rem;
+            gap: 1rem;
+        }
+        .portal-logo {
+            width: 58px;
+            height: 58px;
+            object-fit: contain;
+            flex-shrink: 0;
+        }
+        .portal-school {
+            font-size: 0.78rem;
+            font-weight: 700;
+            color: #1D4ED8;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            margin: 0 0 0.15rem 0;
         }
         .portal-title {
-            font-size: 1.2rem;
+            font-size: 1.15rem;
             font-weight: 700;
             color: #1B365D;
             letter-spacing: -0.01em;
             margin: 0;
         }
         .portal-sub {
-            font-size: 0.84rem;
+            font-size: 0.82rem;
             color: #475569;
-            margin: 0.2rem 0 0 0;
+            margin: 0.18rem 0 0 0;
         }
 
         /* Khối nội dung phẳng tiêu chuẩn */
@@ -407,13 +425,24 @@ def _recalculate_report_totals(report: ExemptionReport) -> None:
     )
 
 
+def _get_logo_data_uri() -> str:
+    if not LOGO_PATH.exists():
+        return ""
+    b64 = base64.b64encode(LOGO_PATH.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
 def _render_header() -> None:
+    logo_uri = _get_logo_data_uri()
+    logo_html = f'<img class="portal-logo" src="{logo_uri}" alt="Logo DLA" />' if logo_uri else ""
     c_hdr, c_adm = st.columns([6.5, 1.0], vertical_alignment="center")
     with c_hdr:
         st.markdown(
-            """
+            f"""
             <div class="portal-header">
+                {logo_html}
                 <div>
+                    <div class="portal-school">Trường Đại học Kinh tế Công nghiệp Long An</div>
                     <div class="portal-title">HỆ THỐNG ĐỌC BẢNG ĐIỂM &amp; XÉT MIỄN TRỪ HỌC PHẦN</div>
                     <div class="portal-sub">Đối chiếu bảng điểm sinh viên với chương trình đào tạo và tính tổng tín chỉ cần học</div>
                 </div>
