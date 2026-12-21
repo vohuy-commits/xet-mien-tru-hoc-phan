@@ -5,11 +5,14 @@ Mọi cấu hình xử lý (API / Local Server, tiền xử lý ảnh, quy chế
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import fitz  # PyMuPDF
 import pandas as pd
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 from core.ai_providers.base import APIQuotaExceededError, is_quota_error
 from core.config import AIConfig, DEFAULT_CURRICULUM_PDF_DIR, EmailConfig, get_admin_password
@@ -371,6 +374,7 @@ def _init_session_state() -> None:
     st.session_state.setdefault("pending_submitted_email", "")
     st.session_state.setdefault("show_admin_panel", str(st.query_params.get("admin", "")) == "1")
     st.session_state.setdefault("admin_authenticated", False)
+    st.session_state.setdefault("last_error_detail", "")
 
 
 def _recalculate_report_totals(report: ExemptionReport) -> None:
@@ -579,6 +583,9 @@ def _render_input_section(ai_config: AIConfig) -> None:
                 st.rerun()
             except Exception as exc:
                 prog_bar.empty()
+                err_detail = f"{type(exc).__name__}: {exc}"
+                logger.exception("Transcript processing error: %s", err_detail)
+                st.session_state["last_error_detail"] = err_detail
                 if isinstance(exc, APIQuotaExceededError) or is_quota_error(exc):
                     st.session_state["quota_exceeded"] = True
                     st.rerun()
@@ -914,6 +921,43 @@ def _render_admin_panel() -> None:
 
     store: HistoryStore = st.session_state["history_store"]
     records = store.list_records(limit=300)
+
+    # Khối chẩn đoán kỹ thuật (chỉ hiển thị cho Quản trị viên)
+    ai_cfg = AIConfig.from_env()
+    ready, status_msg = ai_cfg.is_ready()
+    with st.expander("Chẩn đoán kết nối AI & Nhật ký lỗi gần nhất (Quản trị)", expanded=bool(st.session_state.get("last_error_detail"))):
+        key_hint = (
+            f"Đã nạp ({len(ai_cfg.gemini_api_key)} ký tự, bắt đầu bằng '{ai_cfg.gemini_api_key[:4]}...')"
+            if ai_cfg.gemini_api_key
+            else "Trống"
+        )
+        st.write(f"- **Trạng thái cấu hình:** `{status_msg}` (`ready={ready}`)")
+        if ai_cfg.provider == "gemini":
+            st.write(f"- **Gemini API Key:** {key_hint} | **Model:** `{ai_cfg.gemini_model}`")
+        else:
+            st.write(f"- **Local VLM:** `{ai_cfg.local_vlm_model}` @ `{ai_cfg.local_vlm_base_url}`")
+
+        if st.session_state.get("last_error_detail"):
+            st.error(f"Lỗi gần nhất: `{st.session_state['last_error_detail']}`")
+
+        if st.button("Kiểm tra kết nối AI ngay"):
+            try:
+                if ai_cfg.provider == "gemini":
+                    from google import genai
+
+                    client = genai.Client(api_key=ai_cfg.gemini_api_key)
+                    resp = client.models.generate_content(
+                        model=ai_cfg.gemini_model,
+                        contents="Reply OK",
+                    )
+                    st.success(f"Kết nối Gemini thành công! Phản hồi: {resp.text.strip()[:50]}")
+                else:
+                    import requests
+
+                    r = requests.get(ai_cfg.local_vlm_base_url.rstrip("/") + "/models", timeout=5)
+                    st.success(f"Kết nối Local VLM thành công! HTTP {r.status_code}")
+            except Exception as exc:
+                st.error(f"Kiểm tra thất bại — {type(exc).__name__}: {exc}")
 
     c_search, c_status, c_logout = st.columns([2.2, 1.2, 0.8], vertical_alignment="bottom")
     kw = c_search.text_input(

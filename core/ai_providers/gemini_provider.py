@@ -76,7 +76,10 @@ class GeminiAIProvider(BaseAIProvider):
                 else TranscriptData.model_validate(response.parsed)
             )
         else:
-            data = TranscriptData.model_validate_json(response.text)
+            raw_txt = (response.text or "").strip()
+            if not raw_txt:
+                raise RuntimeError("Gemini trả về nội dung rỗng (có thể bị chặn bộ lọc an toàn hoặc lỗi model).")
+            data = TranscriptData.model_validate_json(raw_txt)
 
         for c in data.courses:
             c.trang = page_num
