@@ -127,10 +127,23 @@ def _render_record_review_workspace(
             use_container_width=True,
         )
 
-    st.text_input(
+    lc1, lc2 = st.columns([2.6, 1.0], vertical_alignment="bottom")
+    lc1.text_input(
         "Đường link hồ sơ riêng của học viên (tự động cập nhật khi quản trị viên xác thực)",
         value=student_link,
         disabled=True,
+        key=f"link_txt_{s.id}",
+    )
+    lc2.markdown(
+        f"""
+        <a href="{student_link}" target="_blank" rel="noopener noreferrer"
+           style="display:block; text-align:center; background:#1B365D; color:#FFFFFF;
+                  text-decoration:none; font-weight:600; font-size:0.88rem;
+                  padding:0.52rem 0.9rem; border-radius:6px; margin-bottom:0.15rem;">
+            Mở link xem thử ↗
+        </a>
+        """,
+        unsafe_allow_html=True,
     )
 
     # Cho phép quản trị viên chuyển Đợt/Năm cho hồ sơ nếu cần
@@ -499,6 +512,7 @@ def _render_tab_records(store: HistoryStore, syn_dict: SynonymDictionary) -> Non
         st.info("Chưa có hồ sơ nào trong đợt/năm đã chọn.")
         return
 
+    base_url = get_app_base_url()
     table_rows = [
         {
             "Mã hồ sơ": r.id,
@@ -506,15 +520,23 @@ def _render_tab_records(store: HistoryStore, syn_dict: SynonymDictionary) -> Non
             "Ngày nộp": r.created_at,
             "Học viên": r.student_name,
             "Email": r.student_email or "—",
-            "Trường cũ": r.source_school or "—",
             "TC miễn": r.exempt_credits,
             "TC cần học": r.remaining_credits,
             "Phiên bản": f"v{r.version}",
             "Trạng thái": r.status,
+            "Link học viên": build_student_record_link(r.id, r.access_token, base_url),
         }
         for r in records
     ]
-    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True, height=270)
+    st.dataframe(
+        pd.DataFrame(table_rows),
+        use_container_width=True,
+        hide_index=True,
+        height=270,
+        column_config={
+            "Link học viên": st.column_config.LinkColumn("Link học viên", display_text="Xem thử ↗"),
+        },
+    )
 
     sel_col, open_col, del_col = st.columns([3.0, 1.1, 0.7], vertical_alignment="bottom")
     sel_id = sel_col.selectbox(
