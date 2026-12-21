@@ -1,0 +1,114 @@
+{
+  "description": "Từ điển chuẩn hóa tên môn học và ánh xạ tương đương học phần (Việt Nam).",
+  "equivalencies": {
+    "triet hoc mac-lenin": [
+      "triet hoc",
+      "triet hoc mac lenin",
+      "nhung nguyen ly co ban cua chu nghia mac lenin",
+      "nhung nguyen ly co ban cua chu nghia mac-lenin",
+      "nhung nguyen ly co ban cua cn mac-lenin"
+    ],
+    "kinh te chinh tri mac-lenin": [
+      "kinh te chinh tri",
+      "kinh te chinh tri mac lenin",
+      "ktct mac-lenin",
+      "ktct mac lenin"
+    ],
+    "chu nghia xa hoi khoa hoc": [
+      "cnxhkh",
+      "chu nghia xa hoi kh",
+      "cnxh khoa hoc"
+    ],
+    "lich su dang cong san viet nam": [
+      "lich su dang",
+      "lich su dang csvn",
+      "lich su dcsvn",
+      "duong loi cach mang cua dang cong san viet nam",
+      "duong loi cach mang cua dang csvn"
+    ],
+    "tu tuong ho chi minh": [
+      "tthcm",
+      "tu tuong hcm"
+    ],
+    "phap luat dai cuong": [
+      "phap luat",
+      "phap luat dc",
+      "pldc"
+    ],
+    "tin hoc dai cuong": [
+      "tin hoc",
+      "tin hoc ung dung",
+      "tin hoc co ban",
+      "tin hoc van phong",
+      "tin hoc dc"
+    ],
+    "tam ly hoc dai cuong": [
+      "tam ly hoc dc",
+      "tam ly hoc",
+      "tam ly hoc ung dung"
+    ],
+    "phuong phap nghien cuu khoa hoc": [
+      "phuong phap luan nghien cuu khoa hoc",
+      "phuong phap nghien cuu khsk",
+      "phuong phap nghien cuu khoa hoc nganh quan ly dat dai",
+      "pp nghien cuu khoa hoc",
+      "ppnckh"
+    ],
+    "giao duc quoc phong": [
+      "giao duc quoc phong va an ninh",
+      "giao duc quoc phong - an ninh",
+      "gdqp",
+      "gdqp-an",
+      "quoc phong",
+      "giao duc quoc phong hp1"
+    ],
+    "giao duc the chat 1": [
+      "giao duc the chat",
+      "the duc 1",
+      "gdtc 1",
+      "cau long 1",
+      "bong chuyen 1",
+      "bong da 1",
+      "bong ban 1",
+      "vo thuat 1",
+      "dien kinh 1"
+    ],
+    "giao duc the chat 2": [
+      "the duc 2",
+      "gdtc 2",
+      "cau long 2",
+      "bong chuyen 2",
+      "bong da 2",
+      "bong ban 2",
+      "vo thuat 2"
+    ],
+    "giao duc the chat 3": [
+      "the duc 3",
+      "gdtc 3",
+      "cau long 3",
+      "bong chuyen 3",
+      "bong da 3",
+      "bong ban 3",
+      "giao duc the chat 2"
+    ],
+    "dan luan ngon ngu hoc": [
+      "co so ngon ngu",
+      "co so ngon ngu hoc",
+      "nhap mon ngon ngu hoc"
+    ]
+  },
+  "group_patterns": {
+    "giao duc quoc phong": [
+      "giao duc quoc phong",
+      "gdqp"
+    ],
+    "giao duc the chat": [
+      "giao duc the chat",
+      "gdtc",
+      "cau long",
+      "bong chuyen",
+      "bong da",
+      "the duc"
+    ]
+  }
+}

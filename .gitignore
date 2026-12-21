@@ -1,0 +1,30 @@
+# Environment & secrets
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# Local database & temporary outputs
+data/app.db
+data/*.db
+*.xlsx
+!data/templates/*.xlsx
+
+# Sensitive student transcripts, pending queue & history (PII - DO NOT commit to public GitHub)
+bang-diem-mau/
+data/pending_queue/
+data/history_images/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
