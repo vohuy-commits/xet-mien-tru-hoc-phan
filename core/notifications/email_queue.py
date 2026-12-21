@@ -22,6 +22,118 @@ def is_valid_email(email: str) -> bool:
     return bool(email and EMAIL_REGEX.match(email.strip()))
 
 
+def build_student_record_link(rec_id: str, token: str, base_url: str = "") -> str:
+    query = f"?record={rec_id}&token={token}"
+    clean_base = (base_url or "").strip().rstrip("/")
+    return f"{clean_base}/{query}" if clean_base else query
+
+
+def test_smtp_connection(email_cfg: EmailConfig) -> tuple[bool, str]:
+    if not email_cfg.is_ready():
+        return False, "Chưa cấu hình SMTP_EMAIL hoặc SMTP_APP_PASSWORD."
+    try:
+        with smtplib.SMTP(email_cfg.smtp_host, email_cfg.smtp_port, timeout=15) as server:
+            server.starttls()
+            server.login(email_cfg.smtp_email, email_cfg.smtp_app_password)
+        return True, f"Kết nối SMTP thành công ({email_cfg.smtp_email} @ {email_cfg.smtp_host}:{email_cfg.smtp_port})."
+    except Exception as exc:
+        return False, f"Lỗi đăng nhập SMTP: {type(exc).__name__}: {exc}"
+
+
+def send_student_initial_link_email(
+    email_cfg: EmailConfig,
+    to_email: str,
+    full_name: str,
+    rec_id: str,
+    record_url: str,
+    report: ExemptionReport,
+    batch_label: str = "",
+) -> None:
+    """Send student's personal link immediately after initial transcript analysis."""
+    msg = EmailMessage()
+    prog = report.program
+    msg["Subject"] = f"[ĐH KT-CN Long An] Hồ sơ xét miễn trừ #{rec_id} — {prog.ten_nganh}"
+    msg["From"] = email_cfg.smtp_email
+    msg["To"] = to_email
+
+    display_name = full_name or report.student_info.ho_ten or "anh/chị"
+    exempt_cnt = sum(1 for d in report.decisions if d.status == "EXEMPT")
+    msg.set_content(
+        f"""Kính chào {display_name},
+
+Hệ thống Xét miễn trừ học phần — Trường Đại học Kinh tế Công nghiệp Long An đã tiếp nhận và phân tích sơ bộ bảng điểm của anh/chị.
+
+Thông tin hồ sơ:
+- Mã hồ sơ: {rec_id}
+- Đợt xét duyệt: {batch_label or 'Mặc định'}
+- Chương trình đào tạo: {prog.ten_nganh} ({prog.he_dao_tao})
+- Dự kiến tín chỉ cần phải học: {report.total_remaining_credits:g} TC
+- Dự kiến tín chỉ được miễn: {report.total_exempt_credits:g} TC ({exempt_cnt} môn)
+- Trạng thái hiện tại: Chờ Phòng Đào tạo xác thực
+
+Đường link theo dõi hồ sơ riêng của anh/chị:
+{record_url}
+
+Lưu ý: Đây là kết quả đối chiếu sơ bộ. Sau khi cán bộ quản trị kiểm tra và xác thực chính thức số tín chỉ, hệ thống sẽ gửi lại thông báo qua email này và tự động cập nhật phiên bản chính thức ngay trên cùng đường link trên.
+
+Trân trọng,
+Trường Đại học Kinh tế Công nghiệp Long An
+"""
+    )
+    _send_smtp_message(email_cfg, msg)
+
+
+def send_student_verified_email(
+    email_cfg: EmailConfig,
+    to_email: str,
+    full_name: str,
+    rec_id: str,
+    record_url: str,
+    report: ExemptionReport,
+    excel_bytes: bytes,
+    admin_note: str = "",
+    version: int = 2,
+) -> None:
+    """Send official verified exemption result + updated personal link + Excel attachment."""
+    msg = EmailMessage()
+    prog = report.program
+    msg["Subject"] = f"[ĐÃ XÁC THỰC] Kết quả xét miễn trừ #{rec_id} — {prog.ten_nganh}"
+    msg["From"] = email_cfg.smtp_email
+    msg["To"] = to_email
+
+    display_name = full_name or report.student_info.ho_ten or "anh/chị"
+    exempt_cnt = sum(1 for d in report.decisions if d.status == "EXEMPT")
+    note_line = f"\n- Ghi chú của cán bộ đào tạo: {admin_note}\n" if admin_note else ""
+
+    msg.set_content(
+        f"""Kính chào {display_name},
+
+Hồ sơ xét miễn trừ học phần của anh/chị đã được cán bộ quản trị Trường Đại học Kinh tế Công nghiệp Long An kiểm tra và XÁC THỰC CHÍNH THỨC (Phiên bản v{version}).
+
+Kết quả đã xác thực:
+- Mã hồ sơ: {rec_id}
+- Chương trình đào tạo: {prog.ten_nganh} ({prog.he_dao_tao})
+- TỔNG TÍN CHỈ CẦN PHẢI HỌC: {report.total_remaining_credits:g} TC
+- TỔNG TÍN CHỈ ĐƯỢC MIỄN: {report.total_exempt_credits:g} TC ({exempt_cnt} môn){note_line}
+Xem chi tiết phiên bản đã cập nhật tại đường link riêng của anh/chị:
+{record_url}
+
+Phiếu kết quả xét miễn trừ (file Excel .xlsx) cũng được đính kèm trong email này.
+
+Trân trọng,
+Trường Đại học Kinh tế Công nghiệp Long An
+"""
+    )
+    safe_name = (report.student_info.ho_ten or full_name or rec_id).replace(" ", "_")
+    msg.add_attachment(
+        excel_bytes,
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=f"Phieu_Mien_Tru_Da_Xac_Thuc_{safe_name}.xlsx",
+    )
+    _send_smtp_message(email_cfg, msg)
+
+
 def _send_smtp_message(email_cfg: EmailConfig, msg: EmailMessage) -> None:
     with smtplib.SMTP(email_cfg.smtp_host, email_cfg.smtp_port, timeout=20) as server:
         server.starttls()

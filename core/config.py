@@ -121,3 +121,8 @@ class EmailConfig:
 def get_admin_password() -> str:
     """Read admin password from st.secrets / .env (defaults to 'admin123' if unset)."""
     return _read_secret("ADMIN_PASSWORD", "admin123").strip() or "admin123"
+
+
+def get_app_base_url() -> str:
+    """Base public URL of the deployed Streamlit app (used to build clickable student links in emails)."""
+    return _read_secret("APP_BASE_URL", "").strip().rstrip("/")

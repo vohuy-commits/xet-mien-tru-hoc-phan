@@ -1,47 +1,44 @@
-"""Hệ Thống Xét Miễn Trừ Học Phần — Giao diện nghiệp vụ Phòng Đào tạo.
+"""Trường Đại học Kinh tế Công nghiệp Long An — Hệ Thống Đọc Bảng Điểm & Xét Miễn Trừ Học Phần.
 
-Mọi cấu hình xử lý (API / Local Server, tiền xử lý ảnh, quy chế xét miễn trừ)
-được thiết lập nội bộ qua .env hoặc Streamlit Secrets.
+3 luồng độc lập:
+1. Học viên nộp bảng điểm (nhập Email -> đọc bảng điểm -> tạo link hồ sơ riêng & gửi email)
+2. Học viên xem hồ sơ qua link cá nhân (?record=<ID>&token=<TOKEN>) — tự động cập nhật khi Admin xác thực
+3. Cổng Quản trị viên tách biệt (core/ui/admin_portal.py) — quản lý Đợt/Năm, đối chiếu 2 bảng, xác thực & gửi lại email
 """
 from __future__ import annotations
 
 import base64
 import logging
 from pathlib import Path
-from typing import Optional
 
 import fitz  # PyMuPDF
-import pandas as pd
 import streamlit as st
 from PIL import Image
 
-logger = logging.getLogger(__name__)
-
-LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo_dla.png"
-
 from core.ai_providers.base import APIQuotaExceededError, is_quota_error
-from core.config import AIConfig, DEFAULT_CURRICULUM_PDF_DIR, EmailConfig, get_admin_password
+from core.config import AIConfig, DEFAULT_CURRICULUM_PDF_DIR, EmailConfig, get_app_base_url
 from core.curriculum.pdf_parser import (
     filter_vb1_only,
     load_saved_curricula,
-    parse_curriculum_excel,
     parse_curriculum_pdf,
-    save_curricula,
 )
-from core.export.excel_exporter import export_exemption_report_excel
 from core.matcher.dictionary import SynonymDictionary
 from core.matcher.exemption_engine import evaluate_exemptions
-from core.matcher.normalizer import normalize_course_name
-from core.notifications.email_queue import is_valid_email, save_pending_request
-from core.storage.history_store import HistoryStore
-from core.schemas import (
-    CurriculumProgram,
-    ExemptionReport,
-    ExemptionRules,
-    TranscriptData,
+from core.notifications.email_queue import (
+    build_student_record_link,
+    is_valid_email,
+    save_pending_request,
+    send_student_initial_link_email,
 )
+from core.schemas import CurriculumProgram, ExemptionRules
+from core.storage.history_store import HistoryStore
+from core.ui.admin_portal import render_admin_portal
+from core.ui.student_portal import render_student_record_view
 from core.vision.extractor import ExtractionOutput, extract_transcript_from_images
 from core.vision.preprocessor import PreprocessOptions
+
+logger = logging.getLogger(__name__)
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo_dla.png"
 
 st.set_page_config(
     page_title="Trường Đại học Kinh tế Công nghiệp Long An — Xét miễn trừ học phần",
@@ -77,7 +74,6 @@ def _inject_portal_css() -> None:
         <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
-        /* Ẩn khung mặc định của Streamlit */
         [data-testid="stSidebar"],
         [data-testid="collapsedControl"],
         #MainMenu,
@@ -98,7 +94,6 @@ def _inject_portal_css() -> None:
             padding-bottom: 3rem !important;
         }
 
-        /* Thanh tiêu đề hành chính phẳng */
         .portal-header {
             background: #FFFFFF;
             border: 1px solid #E2E8F0;
@@ -137,7 +132,6 @@ def _inject_portal_css() -> None:
             margin: 0.18rem 0 0 0;
         }
 
-        /* Khối nội dung phẳng tiêu chuẩn */
         .panel-box {
             background: #FFFFFF;
             border: 1px solid #E2E8F0;
@@ -154,7 +148,6 @@ def _inject_portal_css() -> None:
             border-bottom: 1px solid #F1F5F9;
         }
 
-        /* Dải thông tin hồ sơ sinh viên */
         .student-bar {
             background: #FFFFFF;
             border: 1px solid #E2E8F0;
@@ -178,7 +171,6 @@ def _inject_portal_css() -> None:
             margin-top: 0.15rem;
         }
 
-        /* Dải tổng hợp số liệu chia vạch dọc gọn gàng */
         .summary-strip {
             background: #FFFFFF;
             border: 1px solid #E2E8F0;
@@ -192,12 +184,8 @@ def _inject_portal_css() -> None:
             padding: 0.9rem 1.15rem;
             border-right: 1px solid #E2E8F0;
         }
-        .summary-cell:last-child {
-            border-right: none;
-        }
-        .summary-cell.highlight {
-            background: #F1F5F9;
-        }
+        .summary-cell:last-child { border-right: none; }
+        .summary-cell.highlight { background: #F1F5F9; }
         .summary-label {
             font-size: 0.78rem;
             font-weight: 600;
@@ -212,16 +200,13 @@ def _inject_portal_css() -> None:
             margin-top: 0.25rem;
             line-height: 1.2;
         }
-        .summary-cell.highlight .summary-num {
-            color: #1B365D;
-        }
+        .summary-cell.highlight .summary-num { color: #1B365D; }
         .summary-note {
             font-size: 0.78rem;
             color: #64748B;
             margin-top: 0.2rem;
         }
 
-        /* Hộp thông báo hết quota lịch sự */
         .quota-notice {
             background: #FFFBEB;
             border: 1px solid #F59E0B;
@@ -243,7 +228,6 @@ def _inject_portal_css() -> None:
             margin: 0;
         }
 
-        /* Nút bấm phẳng, sắc nét */
         .stButton > button[kind="primary"],
         .stDownloadButton > button[kind="primary"] {
             background-color: #1B365D !important;
@@ -292,73 +276,12 @@ def _inject_portal_css() -> None:
     )
 
 
-def _render_quota_notice_and_email_form(curricula: list[CurriculumProgram]) -> None:
-    st.markdown(
-        """
-        <div class="quota-notice">
-            <div class="quota-notice-title">Hệ thống tạm thời đạt giới hạn lượt xử lý</div>
-            <p class="quota-notice-body">
-                Lượt xử lý tự động trong khung giờ hiện tại đã tạm hết.
-                Quý thầy/cô và anh/chị có thể quay lại sau ít phút, hoặc <strong>để lại địa chỉ Email bên dưới</strong>
-                để hệ thống tự động xử lý và gửi phiếu kết quả xét miễn trừ về hộp thư ngay khi có lại lượt.<br>
-                <strong>Xin chân thành cảm ơn sự thông cảm của quý vị!</strong>
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if st.session_state.get("pending_submitted_id"):
-        req_id = st.session_state["pending_submitted_id"]
-        sub_email = st.session_state.get("pending_submitted_email", "")
-        st.success(
-            f"Đã ghi nhận hồ sơ #{req_id}. Phiếu kết quả xét miễn trừ sẽ được gửi về địa chỉ **{sub_email}** ngay khi hệ thống xử lý xong. Xin chân thành cảm ơn!"
-        )
-        return
-
-    pending_files: list[tuple[str, bytes]] = st.session_state.get("pending_files", [])
-    with st.form("quota_email_callback_form"):
-        st.markdown("**Đăng ký nhận phiếu kết quả qua Email**")
-        c1, c2, c3 = st.columns([1.4, 1.2, 1.0])
-        req_email = c1.text_input("Địa chỉ Email nhận kết quả (*)", placeholder="vd: sinhvien@gmail.com")
-        req_name = c2.text_input("Họ và tên", placeholder="Nguyễn Văn A")
-        req_phone = c3.text_input("Số điện thoại (tùy chọn)", placeholder="09xx...")
-        submitted = st.form_submit_button(
-            "Gửi yêu cầu nhận kết quả qua Email",
-            type="primary",
-            use_container_width=True,
-        )
-        if submitted:
-            if not is_valid_email(req_email):
-                st.error("Vui lòng nhập địa chỉ Email hợp lệ.")
-            elif not pending_files:
-                st.error("Vui lòng tải lên tệp bảng điểm trước khi gửi yêu cầu.")
-            else:
-                prog_idx = min(st.session_state.get("selected_prog_idx", 0), max(len(curricula) - 1, 0))
-                prog = curricula[prog_idx] if curricula else None
-                prog_id = prog.id if prog else ""
-                prog_label = f"{prog.ten_nganh} — {prog.he_dao_tao}" if prog else "Chưa chọn"
-                req_id, _ = save_pending_request(
-                    email=req_email,
-                    full_name=req_name,
-                    phone=req_phone,
-                    program_id=prog_id,
-                    program_label=prog_label,
-                    files=pending_files,
-                    email_cfg=EmailConfig.from_env(),
-                )
-                st.session_state["pending_submitted_id"] = req_id
-                st.session_state["pending_submitted_email"] = req_email.strip()
-                st.rerun()
-
-
 def _pdf_bytes_to_images(pdf_bytes: bytes) -> list[bytes]:
     images: list[bytes] = []
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
         for page in doc:
-            pix = page.get_pixmap(dpi=180)
-            images.append(pix.tobytes("jpeg"))
+            images.append(page.get_pixmap(dpi=180).tobytes("jpeg"))
     finally:
         doc.close()
     return images
@@ -380,12 +303,8 @@ def _init_session_state() -> None:
         st.session_state["curricula"] = filter_vb1_only(st.session_state["curricula"])
 
     st.session_state.setdefault("selected_prog_idx", 0)
-    st.session_state.setdefault("transcript", None)
-    st.session_state.setdefault("preprocessed_pages", [])
-    st.session_state.setdefault("exemption_report", None)
     st.session_state.setdefault("synonym_dict", SynonymDictionary())
     st.session_state.setdefault("history_store", HistoryStore())
-    st.session_state.setdefault("current_record_id", None)
     st.session_state.setdefault("quota_exceeded", False)
     st.session_state.setdefault("pending_files", [])
     st.session_state.setdefault("pending_submitted_id", None)
@@ -393,36 +312,9 @@ def _init_session_state() -> None:
     st.session_state.setdefault("show_admin_panel", str(st.query_params.get("admin", "")) == "1")
     st.session_state.setdefault("admin_authenticated", False)
     st.session_state.setdefault("last_error_detail", "")
-
-
-def _recalculate_report_totals(report: ExemptionReport) -> None:
-    seen_exempt: set[str] = set()
-    exempt_tc = 0.0
-    for d in report.decisions:
-        if d.status == "EXEMPT":
-            key = normalize_course_name(d.curriculum_course.ten_hoc_phan)
-            if key not in seen_exempt:
-                seen_exempt.add(key)
-                exempt_tc += d.curriculum_course.so_tin_chi or 0.0
-
-    seen_review: set[str] = set()
-    review_tc = 0.0
-    for d in report.decisions:
-        if d.status == "REVIEW":
-            key = normalize_course_name(d.curriculum_course.ten_hoc_phan)
-            if key not in seen_review and key not in seen_exempt:
-                seen_review.add(key)
-                review_tc += d.curriculum_course.so_tin_chi or 0.0
-
-    total_tc = report.program.tong_tin_chi or sum(
-        (c.so_tin_chi or 0.0) for c in report.program.courses
-    )
-    report.total_exempt_credits = round(exempt_tc, 1)
-    report.total_review_credits = round(review_tc, 1)
-    report.total_remaining_credits = round(max(0.0, total_tc - exempt_tc), 1)
-    report.exemption_percent = (
-        round((exempt_tc / total_tc) * 100.0, 1) if total_tc > 0 else 0.0
-    )
+    st.session_state.setdefault("last_submitted_record_id", None)
+    st.session_state.setdefault("last_submitted_token", None)
+    st.session_state.setdefault("last_email_sent_ok", None)
 
 
 def _get_logo_data_uri() -> str:
@@ -444,7 +336,7 @@ def _render_header() -> None:
                 <div>
                     <div class="portal-school">Trường Đại học Kinh tế Công nghiệp Long An</div>
                     <div class="portal-title">HỆ THỐNG ĐỌC BẢNG ĐIỂM &amp; XÉT MIỄN TRỪ HỌC PHẦN</div>
-                    <div class="portal-sub">Đối chiếu bảng điểm sinh viên với chương trình đào tạo và tính tổng tín chỉ cần học</div>
+                    <div class="portal-sub">Đối chiếu bảng điểm sinh viên với chương trình đào tạo Văn bằng 1 và tính tổng tín chỉ cần học</div>
                 </div>
             </div>
             """,
@@ -454,6 +346,7 @@ def _render_header() -> None:
         if st.session_state.get("show_admin_panel"):
             if st.button("Về trang chính", use_container_width=True):
                 st.session_state["show_admin_panel"] = False
+                st.query_params.clear()
                 st.rerun()
         else:
             if st.button("Quản trị", use_container_width=True):
@@ -461,66 +354,108 @@ def _render_header() -> None:
                 st.rerun()
 
 
-def _render_input_section(ai_config: AIConfig) -> None:
+def _render_quota_notice(
+    curricula: list[CurriculumProgram],
+    prefill_email: str,
+    prefill_name: str,
+    prefill_phone: str,
+) -> None:
+    st.markdown(
+        """
+        <div class="quota-notice">
+            <div class="quota-notice-title">Hệ thống tạm thời đạt giới hạn lượt xử lý</div>
+            <p class="quota-notice-body">
+                Lượt xử lý tự động trong khung giờ hiện tại đã tạm hết.
+                Quý thầy/cô và anh/chị có thể quay lại sau ít phút, hoặc xác nhận gửi hồ sơ vào hàng chờ
+                để hệ thống tự động xử lý và gửi đường link kết quả về địa chỉ email đã đăng ký.<br>
+                <strong>Xin chân thành cảm ơn sự thông cảm của quý vị!</strong>
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.session_state.get("pending_submitted_id"):
+        st.success(
+            f"Đã ghi nhận hồ sơ #{st.session_state['pending_submitted_id']}. Đường link kết quả sẽ được gửi về **{st.session_state['pending_submitted_email']}** ngay khi xử lý xong. Xin chân thành cảm ơn!"
+        )
+        return
+
+    pending_files = st.session_state.get("pending_files", [])
+    if pending_files and is_valid_email(prefill_email):
+        if st.button("Lưu hồ sơ vào hàng chờ & Nhận kết quả qua Email", type="primary"):
+            prog_idx = min(st.session_state.get("selected_prog_idx", 0), max(len(curricula) - 1, 0))
+            prog = curricula[prog_idx] if curricula else None
+            req_id, _ = save_pending_request(
+                email=prefill_email,
+                full_name=prefill_name,
+                phone=prefill_phone,
+                program_id=prog.id if prog else "",
+                program_label=f"{prog.ten_nganh} — {prog.he_dao_tao}" if prog else "Văn bằng 1",
+                files=pending_files,
+                email_cfg=EmailConfig.from_env(),
+            )
+            st.session_state["pending_submitted_id"] = req_id
+            st.session_state["pending_submitted_email"] = prefill_email.strip()
+            st.rerun()
+
+
+def _render_student_submission_flow(ai_config: AIConfig, store: HistoryStore) -> None:
     curricula: list[CurriculumProgram] = st.session_state["curricula"]
+    active_batch = store.get_active_batch()
+    base_url = get_app_base_url()
 
-    if st.session_state.get("quota_exceeded"):
-        _render_quota_notice_and_email_form(curricula)
+    # Nếu học viên vừa nộp xong trong phiên này -> hiển thị link riêng + kết quả ngay
+    if st.session_state.get("last_submitted_record_id"):
+        rec = store.get_record(
+            st.session_state["last_submitted_record_id"],
+            token=st.session_state.get("last_submitted_token"),
+        )
+        if rec is not None:
+            link_url = build_student_record_link(rec.summary.id, rec.summary.access_token, base_url)
+            if st.session_state.get("last_email_sent_ok"):
+                st.success(
+                    f"Đã gửi đường link hồ sơ riêng về email **{rec.summary.student_email}**. "
+                    f"Khi Phòng Đào tạo xác thực số tín chỉ, hệ thống sẽ gửi lại thông báo và cập nhật trực tiếp trên link này."
+                )
+            else:
+                st.info(
+                    f"Hồ sơ **{rec.summary.id}** đã được tạo thành công cho email **{rec.summary.student_email}**. "
+                    f"Anh/chị vui lòng lưu lại đường link bên dưới để theo dõi kết quả sau khi Phòng Đào tạo xác thực."
+                )
+            st.text_input("Đường link hồ sơ riêng của anh/chị (nhấn để sao chép)", value=link_url, disabled=True)
+            render_student_record_view(rec, base_url)
+            if st.button("Nộp hồ sơ bảng điểm mới"):
+                st.session_state["last_submitted_record_id"] = None
+                st.session_state["last_submitted_token"] = None
+                st.rerun()
+            return
 
-    col_left, col_right = st.columns([1.0, 1.4], gap="medium")
+    col_left, col_right = st.columns([1.05, 1.35], gap="medium")
 
     with col_left:
         st.markdown(
-            '<div class="panel-box"><div class="panel-title">1. Chương trình đào tạo đối chiếu (Chỉ xét Văn bằng 1)</div>',
+            f'<div class="panel-box"><div class="panel-title">1. Thông tin học viên &amp; Chương trình ({active_batch.label})</div>',
             unsafe_allow_html=True,
         )
+        stu_email = st.text_input(
+            "Email học viên để nhận link kết quả (*)",
+            placeholder="vd: nguyenvana@gmail.com",
+            help="Bắt buộc nhập email để hệ thống gửi đường link hồ sơ riêng và gửi lại kết quả sau khi quản trị viên xác thực.",
+        ).strip()
+        c_n, c_p = st.columns(2)
+        stu_name = c_n.text_input("Họ và tên (tùy chọn)", placeholder="Tự đọc từ bảng điểm").strip()
+        stu_phone = c_p.text_input("Số điện thoại (tùy chọn)", placeholder="09xx...").strip()
+
         if curricula:
             prog_idx = st.selectbox(
-                "Chọn ngành & hệ đào tạo",
+                "Chương trình đào tạo xét miễn trừ (Văn bằng 1)",
                 options=list(range(len(curricula))),
                 index=min(st.session_state["selected_prog_idx"], len(curricula) - 1),
                 format_func=lambda i: f"{curricula[i].ten_nganh} — {curricula[i].he_dao_tao} ({curricula[i].tong_tin_chi or '?'} TC)",
-                label_visibility="collapsed",
             )
             st.session_state["selected_prog_idx"] = prog_idx
-            sel_prog = curricula[prog_idx]
-            st.caption(
-                f"{sel_prog.truong or 'Chương trình đào tạo'} · {len(sel_prog.courses)} học phần · Tổng {sel_prog.tong_tin_chi or '?'} tín chỉ"
-            )
         else:
             st.warning("Chưa có dữ liệu chương trình đào tạo.")
-
-        with st.expander("Thêm chương trình đào tạo mới (PDF / Excel)", expanded=not bool(curricula)):
-            up_cur = st.file_uploader(
-                "Chọn file PDF hoặc Excel",
-                type=["pdf", "xlsx"],
-                key="cur_uploader",
-            )
-            if up_cur is not None:
-                if up_cur.name.lower().endswith(".pdf"):
-                    if st.button("Nạp từ PDF", use_container_width=True):
-                        parsed = filter_vb1_only(parse_curriculum_pdf(up_cur.getvalue()))
-                        if parsed:
-                            by_id = {p.id: p for p in curricula}
-                            for p in parsed:
-                                by_id[p.id] = p
-                            st.session_state["curricula"] = list(by_id.values())
-                            save_curricula(st.session_state["curricula"])
-                            st.success(f"Đã nạp {len(parsed)} chương trình Văn bằng 1.")
-                            st.rerun()
-                        else:
-                            st.warning("Không tìm thấy chương trình Văn bằng 1 trong file PDF này.")
-                else:
-                    nganh = st.text_input("Tên ngành", value="Ngôn ngữ Anh")
-                    if st.button("Nạp từ Excel (Văn bằng 1)", use_container_width=True):
-                        prog = parse_curriculum_excel(up_cur.getvalue(), nganh, "Văn bằng 1")
-                        by_id = {p.id: p for p in curricula}
-                        by_id[prog.id] = prog
-                        st.session_state["curricula"] = list(by_id.values())
-                        save_curricula(st.session_state["curricula"])
-                        st.success("Đã nạp chương trình đào tạo.")
-                        st.rerun()
-
         st.markdown("</div>", unsafe_allow_html=True)
 
     with col_right:
@@ -539,30 +474,29 @@ def _render_input_section(ai_config: AIConfig) -> None:
         if not ready:
             st.warning("Hệ thống đang bảo trì kết nối xử lý. Quý vị vui lòng quay lại sau ít phút. Xin cảm ơn!")
 
-        b1, b2 = st.columns([2.2, 1])
-        with b1:
-            run_clicked = st.button(
-                f"Đọc bảng điểm & So sánh ({len(uploaded_files)} tệp)"
-                if uploaded_files
-                else "Đọc bảng điểm & So sánh",
-                type="primary",
-                use_container_width=True,
-                disabled=not (uploaded_files and curricula and ready),
-            )
-        with b2:
-            if st.session_state.get("exemption_report") is not None:
-                if st.button("Xóa / Hồ sơ mới", use_container_width=True):
-                    st.session_state["transcript"] = None
-                    st.session_state["preprocessed_pages"] = []
-                    st.session_state["exemption_report"] = None
-                    st.session_state["quota_exceeded"] = False
-                    st.rerun()
+        email_ok = is_valid_email(stu_email)
+        if stu_email and not email_ok:
+            st.warning("Vui lòng nhập đúng định dạng địa chỉ Email.")
 
-        if run_clicked and uploaded_files and curricula:
+        run_clicked = st.button(
+            f"Đọc bảng điểm & Gửi link hồ sơ về Email ({len(uploaded_files)} tệp)"
+            if uploaded_files
+            else "Đọc bảng điểm & Gửi link hồ sơ về Email",
+            type="primary",
+            use_container_width=True,
+            disabled=not (uploaded_files and curricula and ready and email_ok),
+        )
+        if not stu_email:
+            st.caption("Vui lòng nhập Email học viên ở mục 1 trước khi bấm phân tích bảng điểm.")
+
+        if st.session_state.get("quota_exceeded"):
+            _render_quota_notice(curricula, stu_email, stu_name, stu_phone)
+
+        if run_clicked and uploaded_files and curricula and email_ok:
             st.session_state["quota_exceeded"] = False
             st.session_state["pending_submitted_id"] = None
             st.session_state["pending_files"] = [(f.name, f.getvalue()) for f in uploaded_files]
-            prog_bar = st.progress(0.05, text="Đang chuẩn bị dữ liệu ảnh...")
+            prog_bar = st.progress(0.05, text="Đang chuẩn bị ảnh bảng điểm...")
             try:
                 image_list: list[bytes] = []
                 for f in uploaded_files:
@@ -581,7 +515,7 @@ def _render_input_section(ai_config: AIConfig) -> None:
                     progress_callback=_cb,
                 )
 
-                prog_bar.progress(0.85, text="Đang đối chiếu với chương trình đào tạo...")
+                prog_bar.progress(0.84, text="Đang đối chiếu với chương trình đào tạo Văn bằng 1...")
                 target_program = curricula[st.session_state["selected_prog_idx"]]
                 report = evaluate_exemptions(
                     transcript=ext_out.transcript,
@@ -591,23 +525,42 @@ def _render_input_section(ai_config: AIConfig) -> None:
                     ai_config=ai_config,
                 )
 
-                st.session_state["transcript"] = ext_out.transcript
-                st.session_state["preprocessed_pages"] = ext_out.preprocessed_pages
-                st.session_state["exemption_report"] = report
+                prog_bar.progress(0.92, text="Đang tạo link hồ sơ cá nhân & gửi Email...")
+                raw_imgs = [p.original_bytes for p in ext_out.preprocessed_pages]
+                rec_id, token = store.save_new_record(
+                    transcript=ext_out.transcript,
+                    report=report,
+                    image_bytes_list=raw_imgs,
+                    student_email=stu_email,
+                    student_phone=stu_phone,
+                    student_name_override=stu_name,
+                    batch=active_batch,
+                    status="Chờ xác thực",
+                )
 
-                # Tự động lưu vào lịch sử cho quản trị viên đối chiếu sau này
-                try:
-                    raw_imgs = [p.original_bytes for p in ext_out.preprocessed_pages]
-                    rec_id = st.session_state["history_store"].save_new_record(
-                        transcript=ext_out.transcript,
-                        report=report,
-                        image_bytes_list=raw_imgs,
-                        status="Mới đọc",
-                    )
-                    st.session_state["current_record_id"] = rec_id
-                except Exception:
-                    st.session_state["current_record_id"] = None
+                email_sent_ok = False
+                email_cfg = EmailConfig.from_env()
+                if email_cfg.is_ready():
+                    try:
+                        rec_url = build_student_record_link(rec_id, token, base_url)
+                        send_student_initial_link_email(
+                            email_cfg=email_cfg,
+                            to_email=stu_email,
+                            full_name=stu_name or ext_out.transcript.student_info.ho_ten or "",
+                            rec_id=rec_id,
+                            record_url=rec_url,
+                            report=report,
+                            batch_label=active_batch.label,
+                        )
+                        email_sent_ok = True
+                    except Exception as mail_exc:
+                        logger.warning("Initial link email failed: %s", mail_exc)
 
+                st.session_state["last_submitted_record_id"] = rec_id
+                st.session_state["last_submitted_token"] = token
+                st.session_state["last_email_sent_ok"] = email_sent_ok
+                st.query_params["record"] = rec_id
+                st.query_params["token"] = token
                 prog_bar.empty()
                 st.rerun()
             except Exception as exc:
@@ -626,472 +579,36 @@ def _render_input_section(ai_config: AIConfig) -> None:
         st.markdown("</div>", unsafe_allow_html=True)
 
 
-def _render_results_section() -> None:
-    report: Optional[ExemptionReport] = st.session_state.get("exemption_report")
-    transcript: Optional[TranscriptData] = st.session_state.get("transcript")
-    if report is None or transcript is None:
-        return
-
-    stu = report.student_info
-    prog = report.program
-
-    # Thông tin sinh viên + nút xuất Excel
-    top_l, top_r = st.columns([2.8, 1], vertical_alignment="center")
-    with top_l:
-        meta_parts = [
-            x
-            for x in [
-                f"Mã SV: {stu.ma_sv}" if stu.ma_sv else None,
-                stu.truong_cap_bang,
-                f"Ngành cũ: {stu.nganh_dao_tao}" if stu.nganh_dao_tao else None,
-                f"Năm TN: {stu.nam_tot_nghiep}" if stu.nam_tot_nghiep else None,
-            ]
-            if x
-        ]
-        st.markdown(
-            f"""
-            <div class="student-bar">
-                <div>
-                    <div class="student-bar-name">{stu.ho_ten or "Hồ sơ sinh viên"}</div>
-                    <div class="student-bar-meta">{" | ".join(meta_parts) if meta_parts else "Đã trích xuất từ bảng điểm"}</div>
-                </div>
-                <div style="font-size:0.84rem; font-weight:600; color:#1B365D;">
-                    CTĐT: {prog.ten_nganh} ({prog.he_dao_tao})
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with top_r:
-        excel_bytes = export_exemption_report_excel(report, transcript)
-        safe_name = (stu.ho_ten or "sinh_vien").replace(" ", "_")
-        st.download_button(
-            label="Xuất phiếu Excel (.xlsx)",
-            data=excel_bytes,
-            file_name=f"Phieu_Mien_Tru_{safe_name}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-            use_container_width=True,
-        )
-
-    # Dải số liệu tổng hợp phẳng 4 cột
-    exempt_cnt = sum(1 for d in report.decisions if d.status == "EXEMPT")
-    review_cnt = sum(1 for d in report.decisions if d.status == "REVIEW")
-    not_cnt = sum(1 for d in report.decisions if d.status == "NOT_EXEMPT")
-    total_prog_tc = prog.tong_tin_chi or sum(
-        (c.so_tin_chi or 0.0) for c in prog.courses
-    )
-    exempt_sub_note = f"{exempt_cnt} môn ({report.exemption_percent}%)"
-
-    st.markdown(
-        f"""
-        <div class="summary-strip">
-            <div class="summary-cell highlight">
-                <div class="summary-label">Tổng tín chỉ cần phải học</div>
-                <div class="summary-num">{report.total_remaining_credits:g} TC</div>
-                <div class="summary-note">CTĐT {total_prog_tc:g} TC − Miễn {report.total_exempt_credits:g} TC</div>
-            </div>
-            <div class="summary-cell">
-                <div class="summary-label">Đã xác nhận miễn</div>
-                <div class="summary-num">{report.total_exempt_credits:g} TC</div>
-                <div class="summary-note">{exempt_sub_note}</div>
-            </div>
-            <div class="summary-cell">
-                <div class="summary-label">Chờ xem xét</div>
-                <div class="summary-num">{review_cnt} môn</div>
-                <div class="summary-note">{report.total_review_credits:g} tín chỉ cần duyệt</div>
-            </div>
-            <div class="summary-cell">
-                <div class="summary-label">Chưa có trên bảng điểm</div>
-                <div class="summary-num">{not_cnt} môn</div>
-                <div class="summary-note">Đã đọc {len(transcript.courses)} môn từ ảnh</div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    for gw in report.global_warnings:
-        st.info(gw)
-
-    tab_compare, tab_image = st.tabs(
-        ["Đối chiếu 2 bảng & Xác nhận miễn trừ", "Ảnh bảng điểm gốc"]
-    )
-
-    with tab_compare:
-        f_col, s_col = st.columns([2.2, 1.2])
-        with f_col:
-            status_filter = st.radio(
-                "Bộ lọc",
-                options=["ALL", "MATCHED", "EXEMPT", "REVIEW", "NOT_EXEMPT"],
-                format_func=lambda x: {
-                    "ALL": f"Tất cả ({len(report.decisions)})",
-                    "MATCHED": f"Giống / Tương đương ({exempt_cnt + review_cnt})",
-                    "EXEMPT": f"Đã miễn ({exempt_cnt})",
-                    "REVIEW": f"Chờ duyệt ({review_cnt})",
-                    "NOT_EXEMPT": f"Cần học ({not_cnt})",
-                }[x],
-                horizontal=True,
-                label_visibility="collapsed",
-            )
-        with s_col:
-            search_kw = st.text_input(
-                "Tìm môn học",
-                placeholder="Tìm tên môn trên cả 2 bảng...",
-                label_visibility="collapsed",
-            ).strip().lower()
-
-        matched_tr_names = {
-            m.ten_mon
-            for d in report.decisions
-            if d.matched_transcript_courses
-            for m in d.matched_transcript_courses
-        }
-
-        col_ctdt, col_bd = st.columns([1.45, 1.0], gap="medium")
-
-        # BẢNG 1 (TRÁI): CHƯƠNG TRÌNH ĐÀO TẠO + XÁC NHẬN MIỄN
-        with col_ctdt:
-            st.markdown(
-                f'<div class="tbl-heading">Bảng 1: Chương trình đào tạo ({prog.ten_nganh} — {prog.he_dao_tao})</div>',
-                unsafe_allow_html=True,
-            )
-            ctdt_rows = []
-            row_to_dec_idx: list[int] = []
-            for idx, dec in enumerate(report.decisions):
-                if status_filter == "MATCHED" and not dec.matched_transcript_courses:
-                    continue
-                elif status_filter in ("EXEMPT", "REVIEW", "NOT_EXEMPT") and dec.status != status_filter:
-                    continue
-
-                if search_kw:
-                    in_cur = search_kw in dec.curriculum_course.ten_hoc_phan.lower()
-                    in_tr = any(search_kw in m.ten_mon.lower() for m in dec.matched_transcript_courses)
-                    if not (in_cur or in_tr):
-                        continue
-
-                if dec.matched_transcript_courses:
-                    matched_label = " + ".join(m.ten_mon for m in dec.matched_transcript_courses)
-                    if dec.confidence >= 0.95 or dec.match_tier == "DICTIONARY":
-                        sim_label = "Giống"
-                    else:
-                        sim_label = f"Tương đương ({int(dec.confidence * 100)}%)"
-                else:
-                    matched_label = "—"
-                    sim_label = "Không có"
-
-                cur_tc = dec.curriculum_course.so_tin_chi
-                tc_cell = f"{cur_tc:g}" if cur_tc is not None else "ĐK"
-
-                ctdt_rows.append(
-                    {
-                        "Học phần (CTĐT)": dec.curriculum_course.ten_hoc_phan,
-                        "TC": tc_cell,
-                        "Môn trên bảng điểm": matched_label,
-                        "So sánh": sim_label,
-                        "Xác nhận miễn": dec.status == "EXEMPT",
-                    }
-                )
-                row_to_dec_idx.append(idx)
-
-            if not ctdt_rows:
-                st.info("Không có học phần nào khớp bộ lọc.")
-            else:
-                edited_ctdt = st.data_editor(
-                    pd.DataFrame(ctdt_rows),
-                    use_container_width=True,
-                    hide_index=True,
-                    height=520,
-                    disabled=["Học phần (CTĐT)", "TC", "Môn trên bảng điểm", "So sánh"],
-                    column_config={
-                        "Học phần (CTĐT)": st.column_config.TextColumn("Học phần (CTĐT)", width="medium"),
-                        "TC": st.column_config.TextColumn("TC", width="small"),
-                        "Môn trên bảng điểm": st.column_config.TextColumn("Môn giống / tương đương", width="medium"),
-                        "So sánh": st.column_config.TextColumn("So sánh", width="small"),
-                        "Xác nhận miễn": st.column_config.CheckboxColumn("Miễn", width="small"),
-                    },
-                    key="editor_ctdt_confirm",
-                )
-
-                if st.button("Lưu xác nhận & Tính lại tín chỉ", type="primary", use_container_width=True):
-                    for r_pos, dec_i in enumerate(row_to_dec_idx):
-                        checked = bool(edited_ctdt.iloc[r_pos]["Xác nhận miễn"])
-                        dec_obj = report.decisions[dec_i]
-                        if checked:
-                            dec_obj.status = "EXEMPT"
-                            if not dec_obj.reason or "Không tìm thấy" in dec_obj.reason:
-                                dec_obj.reason = "Đã được xác nhận miễn trừ."
-                            if dec_obj.matched_transcript_courses:
-                                st.session_state["synonym_dict"].add_equivalence(
-                                    dec_obj.curriculum_course.ten_hoc_phan,
-                                    dec_obj.matched_transcript_courses[0].ten_mon,
-                                )
-                        else:
-                            if dec_obj.status == "EXEMPT":
-                                dec_obj.status = (
-                                    "REVIEW" if dec_obj.matched_transcript_courses else "NOT_EXEMPT"
-                                )
-                    _recalculate_report_totals(report)
-                    if st.session_state.get("current_record_id"):
-                        st.session_state["history_store"].update_record_report(
-                            st.session_state["current_record_id"],
-                            report,
-                            status="Đã duyệt",
-                        )
-                    st.rerun()
-
-        # BẢNG 2 (PHẢI): BẢNG ĐIỂM SINH VIÊN (GỌN 4 CỘT)
-        with col_bd:
-            st.markdown(
-                f'<div class="tbl-heading">Bảng 2: Bảng điểm sinh viên ({len(transcript.courses)} môn)</div>',
-                unsafe_allow_html=True,
-            )
-            bd_rows = []
-            for tc in transcript.courses:
-                if search_kw and search_kw not in tc.ten_mon.lower():
-                    continue
-                if tc.khoi_luong is None:
-                    tc_disp = "—"
-                elif tc.don_vi == "TC":
-                    tc_disp = f"{tc.khoi_luong:g}"
-                else:
-                    tc_disp = f"{tc.khoi_luong:g} {tc.don_vi}"
-
-                bd_rows.append(
-                    {
-                        "Tên môn học": tc.ten_mon,
-                        "TC": tc_disp,
-                        "Trạng thái": "Đã ghép" if tc.ten_mon in matched_tr_names else "",
-                    }
-                )
-
-            st.dataframe(
-                pd.DataFrame(bd_rows) if bd_rows else pd.DataFrame(columns=["Tên môn học", "TC", "Trạng thái"]),
-                use_container_width=True,
-                hide_index=True,
-                height=520,
-                column_config={
-                    "Tên môn học": st.column_config.TextColumn("Tên môn học", width="large"),
-                    "TC": st.column_config.TextColumn("TC", width="small"),
-                    "Trạng thái": st.column_config.TextColumn("Trạng thái", width="small"),
-                },
-            )
-
-        with st.expander("Ghép thủ công môn bảng điểm vào học phần CTĐT"):
-            c_cur, c_tr, c_btn = st.columns([1.4, 1.4, 0.8], vertical_alignment="bottom")
-            dec_idx = c_cur.selectbox(
-                "Học phần CTĐT",
-                options=list(range(len(report.decisions))),
-                format_func=lambda i: report.decisions[i].curriculum_course.ten_hoc_phan,
-            )
-            tr_opts = [tc.ten_mon for tc in transcript.courses]
-            chosen_tr = c_tr.selectbox("Môn tương đương trên bảng điểm", options=tr_opts)
-            if c_btn.button("Ghép & Miễn", type="primary", use_container_width=True):
-                target_dec = report.decisions[dec_idx]
-                found = next((t for t in transcript.courses if t.ten_mon == chosen_tr), None)
-                if found:
-                    target_dec.matched_transcript_courses = [found]
-                    target_dec.status = "EXEMPT"
-                    target_dec.match_tier = "MANUAL"
-                    target_dec.confidence = 1.0
-                    target_dec.reason = f"Xác nhận tương đương với '{found.ten_mon}'."
-                    st.session_state["synonym_dict"].add_equivalence(
-                        target_dec.curriculum_course.ten_hoc_phan,
-                        found.ten_mon,
-                    )
-                    _recalculate_report_totals(report)
-                    if st.session_state.get("current_record_id"):
-                        st.session_state["history_store"].update_record_report(
-                            st.session_state["current_record_id"],
-                            report,
-                            status="Đã duyệt",
-                        )
-                    st.rerun()
-
-    with tab_image:
-        pages = st.session_state.get("preprocessed_pages", [])
-        if pages:
-            p_idx = 0
-            if len(pages) > 1:
-                p_idx = st.selectbox(
-                    "Chọn trang",
-                    options=list(range(len(pages))),
-                    format_func=lambda i: f"Trang {i + 1}",
-                )
-            page_item = pages[p_idx]
-            img_bytes = page_item if isinstance(page_item, (bytes, bytearray)) else page_item.original_bytes
-            st.image(
-                img_bytes,
-                use_container_width=True,
-                caption=f"Trang {p_idx + 1}",
-            )
-        else:
-            st.info("Không có ảnh gốc đính kèm.")
-
-
-def _render_admin_panel() -> None:
-    st.markdown(
-        '<div class="panel-box"><div class="panel-title">Cổng Quản Trị — Lịch Sử Hồ Sơ &amp; Đối Chiếu Môn Học</div>',
-        unsafe_allow_html=True,
-    )
-
-    if not st.session_state.get("admin_authenticated"):
-        with st.form("admin_login_form"):
-            pw = st.text_input("Mật khẩu quản trị", type="password", placeholder="Nhập mật khẩu quản trị viên...")
-            ok = st.form_submit_button("Đăng nhập quản trị", type="primary")
-            if ok:
-                if pw == get_admin_password():
-                    st.session_state["admin_authenticated"] = True
-                    st.rerun()
-                else:
-                    st.error("Mật khẩu quản trị không đúng.")
-        st.markdown("</div>", unsafe_allow_html=True)
-        return
-
-    store: HistoryStore = st.session_state["history_store"]
-    records = store.list_records(limit=300)
-
-    # Khối chẩn đoán kỹ thuật (chỉ hiển thị cho Quản trị viên)
-    ai_cfg = AIConfig.from_env()
-    ready, status_msg = ai_cfg.is_ready()
-    with st.expander("Chẩn đoán kết nối AI & Nhật ký lỗi gần nhất (Quản trị)", expanded=bool(st.session_state.get("last_error_detail"))):
-        key_hint = (
-            f"Đã nạp ({len(ai_cfg.gemini_api_key)} ký tự, bắt đầu bằng '{ai_cfg.gemini_api_key[:4]}...')"
-            if ai_cfg.gemini_api_key
-            else "Trống"
-        )
-        st.write(f"- **Trạng thái cấu hình:** `{status_msg}` (`ready={ready}`)")
-        if ai_cfg.provider == "gemini":
-            st.write(f"- **Gemini API Key:** {key_hint} | **Model:** `{ai_cfg.gemini_model}`")
-        else:
-            st.write(f"- **Local VLM:** `{ai_cfg.local_vlm_model}` @ `{ai_cfg.local_vlm_base_url}`")
-
-        if st.session_state.get("last_error_detail"):
-            st.error(f"Lỗi gần nhất: `{st.session_state['last_error_detail']}`")
-
-        if st.button("Kiểm tra kết nối AI ngay"):
-            try:
-                if ai_cfg.provider == "gemini":
-                    from google import genai
-
-                    client = genai.Client(api_key=ai_cfg.gemini_api_key)
-                    resp = client.models.generate_content(
-                        model=ai_cfg.gemini_model,
-                        contents="Reply OK",
-                    )
-                    st.success(f"Kết nối Gemini thành công! Phản hồi: {resp.text.strip()[:50]}")
-                else:
-                    import requests
-
-                    r = requests.get(ai_cfg.local_vlm_base_url.rstrip("/") + "/models", timeout=5)
-                    st.success(f"Kết nối Local VLM thành công! HTTP {r.status_code}")
-            except Exception as exc:
-                st.error(f"Kiểm tra thất bại — {type(exc).__name__}: {exc}")
-
-    c_search, c_status, c_logout = st.columns([2.2, 1.2, 0.8], vertical_alignment="bottom")
-    kw = c_search.text_input(
-        "Tìm hồ sơ",
-        placeholder="Tìm theo họ tên sinh viên, mã SV, trường cũ hoặc mã hồ sơ...",
-        label_visibility="collapsed",
-    ).strip().lower()
-    st_filter = c_status.selectbox(
-        "Trạng thái",
-        options=["Tất cả", "Mới đọc", "Đã duyệt"],
-        label_visibility="collapsed",
-    )
-    if c_logout.button("Đăng xuất", use_container_width=True):
-        st.session_state["admin_authenticated"] = False
-        st.session_state["show_admin_panel"] = False
-        st.rerun()
-
-    filtered = [
-        r
-        for r in records
-        if (st_filter == "Tất cả" or r.status == st_filter)
-        and (
-            not kw
-            or kw in r.student_name.lower()
-            or kw in r.student_id.lower()
-            or kw in r.source_school.lower()
-            or kw in r.id.lower()
-        )
-    ]
-
-    if not filtered:
-        st.info("Chưa có hồ sơ lịch sử nào khớp bộ lọc.")
-        st.markdown("</div>", unsafe_allow_html=True)
-        return
-
-    hist_rows = [
-        {
-            "Mã hồ sơ": r.id,
-            "Thời gian": r.created_at,
-            "Sinh viên": r.student_name,
-            "Trường cũ": r.source_school,
-            "CTĐT đích": r.program_label,
-            "TC miễn": r.exempt_credits,
-            "TC cần học": r.remaining_credits,
-            "Trạng thái": r.status,
-        }
-        for r in filtered
-    ]
-    st.dataframe(
-        pd.DataFrame(hist_rows),
-        use_container_width=True,
-        hide_index=True,
-        height=260,
-    )
-
-    sel_col, open_col, del_col = st.columns([2.8, 1.1, 0.7], vertical_alignment="bottom")
-    sel_id = sel_col.selectbox(
-        "Chọn hồ sơ để mở đối chiếu & thao tác",
-        options=[r.id for r in filtered],
-        format_func=lambda rid: next(
-            (
-                f"{r.created_at} | {r.student_name} — {r.source_school or 'Không rõ trường'} (Cần học: {r.remaining_credits:g} TC · {r.status})"
-                for r in filtered
-                if r.id == rid
-            ),
-            rid,
-        ),
-    )
-    if open_col.button("Mở hồ sơ đối chiếu", type="primary", use_container_width=True):
-        loaded = store.get_record(sel_id)
-        if loaded is not None:
-            st.session_state["transcript"] = loaded.transcript
-            st.session_state["exemption_report"] = loaded.report
-            st.session_state["preprocessed_pages"] = loaded.image_bytes_list
-            st.session_state["current_record_id"] = loaded.summary.id
-            st.rerun()
-    if del_col.button("Xóa hồ sơ", use_container_width=True):
-        store.delete_record(sel_id)
-        if st.session_state.get("current_record_id") == sel_id:
-            st.session_state["current_record_id"] = None
-            st.session_state["transcript"] = None
-            st.session_state["exemption_report"] = None
-            st.session_state["preprocessed_pages"] = []
-        st.rerun()
-
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # Hiển thị ngay giao diện 2 bảng đối chiếu + ảnh gốc cho hồ sơ đang mở
-    if st.session_state.get("exemption_report") is not None:
-        st.caption(f"Đang mở hồ sơ quản trị: **{st.session_state.get('current_record_id')}** — mọi thao tác lưu xác nhận hoặc ghép môn sẽ tự cập nhật vào lịch sử.")
-        _render_results_section()
-
-
 def main() -> None:
     _inject_portal_css()
     _init_session_state()
 
+    store: HistoryStore = st.session_state["history_store"]
+    syn_dict: SynonymDictionary = st.session_state["synonym_dict"]
     ai_config = AIConfig.from_env()
     _render_header()
 
+    # 1. Cổng Quản trị viên tách biệt hoàn toàn
     if st.session_state.get("show_admin_panel"):
-        _render_admin_panel()
-    else:
-        _render_input_section(ai_config)
-        _render_results_section()
+        render_admin_portal(store, syn_dict)
+        return
+
+    # 2. Luồng Học viên mở link hồ sơ cá nhân (?record=...&token=...)
+    q_rec = str(st.query_params.get("record", "")).strip()
+    q_tok = str(st.query_params.get("token", "")).strip()
+    if q_rec:
+        loaded = store.get_record(q_rec, token=q_tok if q_tok else None)
+        if loaded is None:
+            st.error("Không tìm thấy hồ sơ hoặc đường link không hợp lệ.")
+            if st.button("Quay về trang nộp hồ sơ"):
+                st.query_params.clear()
+                st.rerun()
+        else:
+            render_student_record_view(loaded, base_url=get_app_base_url())
+        return
+
+    # 3. Luồng Học viên nộp bảng điểm mới
+    _render_student_submission_flow(ai_config, store)
 
 
 if __name__ == "__main__":
