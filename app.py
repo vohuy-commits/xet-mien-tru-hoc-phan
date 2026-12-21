@@ -440,11 +440,10 @@ def _render_student_submission_flow(ai_config: AIConfig, store: HistoryStore) ->
         stu_email = st.text_input(
             "Email học viên để nhận link kết quả (*)",
             placeholder="vd: nguyenvana@gmail.com",
-            help="Bắt buộc nhập email để hệ thống gửi đường link hồ sơ riêng và gửi lại kết quả sau khi quản trị viên xác thực.",
+            help="Hệ thống sẽ tự đọc họ tên từ bảng điểm và gửi đường link hồ sơ riêng về email này.",
         ).strip()
-        c_n, c_p = st.columns(2)
-        stu_name = c_n.text_input("Họ và tên (tùy chọn)", placeholder="Tự đọc từ bảng điểm").strip()
-        stu_phone = c_p.text_input("Số điện thoại (tùy chọn)", placeholder="09xx...").strip()
+        stu_name = ""
+        stu_phone = ""
 
         if curricula:
             prog_idx = st.selectbox(
