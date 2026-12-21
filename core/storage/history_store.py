@@ -207,6 +207,20 @@ class HistoryStore:
             conn.execute("UPDATE admission_batches SET is_active = 1 WHERE id = ?", (batch_id,))
             conn.commit()
 
+    def update_batch(self, batch_id: str, new_name: str, new_year: int) -> None:
+        """Rename/update a batch and cascade updated name/year to its records."""
+        clean_name = new_name.strip()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE admission_batches SET name = ?, year = ? WHERE id = ?",
+                (clean_name, int(new_year), batch_id),
+            )
+            conn.execute(
+                "UPDATE history_records SET batch_name = ?, batch_year = ? WHERE batch_id = ?",
+                (clean_name, int(new_year), batch_id),
+            )
+            conn.commit()
+
     def delete_batch(self, batch_id: str) -> bool:
         with self._connect() as conn:
             cnt = conn.execute(

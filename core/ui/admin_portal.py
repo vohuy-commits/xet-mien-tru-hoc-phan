@@ -133,6 +133,23 @@ def _render_record_review_workspace(
         disabled=True,
     )
 
+    # Cho phép quản trị viên chuyển Đợt/Năm cho hồ sơ nếu cần
+    all_batches = store.list_batches()
+    if all_batches:
+        bc1, bc2 = st.columns([2.5, 1.0], vertical_alignment="bottom")
+        cur_b_idx = next((i for i, b in enumerate(all_batches) if b.id == s.batch_id), 0)
+        new_b_idx = bc1.selectbox(
+            "Thuộc Đợt / Năm",
+            options=list(range(len(all_batches))),
+            index=cur_b_idx,
+            format_func=lambda i: all_batches[i].label,
+            key=f"mv_b_{s.id}",
+        )
+        if bc2.button("Chuyển đợt", use_container_width=True, key=f"mv_b_btn_{s.id}"):
+            store.update_record_batch(s.id, all_batches[new_b_idx])
+            st.success(f"Đã chuyển hồ sơ sang {all_batches[new_b_idx].label}.")
+            st.rerun()
+
     exempt_cnt = sum(1 for d in report.decisions if d.status == "EXEMPT")
     review_cnt = sum(1 for d in report.decisions if d.status == "REVIEW")
     not_cnt = sum(1 for d in report.decisions if d.status == "NOT_EXEMPT")
@@ -560,12 +577,29 @@ def _render_tab_batches(store: HistoryStore) -> None:
     st.dataframe(pd.DataFrame(b_rows), use_container_width=True, hide_index=True)
 
     if batches:
-        c_sel, c_act, c_del = st.columns([2.5, 1.2, 0.9], vertical_alignment="bottom")
-        chosen_bid = c_sel.selectbox(
-            "Chọn đợt thao tác",
+        st.markdown('<div class="panel-box"><div class="panel-title">Thao tác &amp; Chỉnh sửa Đợt / Năm</div>', unsafe_allow_html=True)
+        chosen_bid = st.selectbox(
+            "Chọn đợt cần thao tác",
             options=[b.id for b in batches],
-            format_func=lambda bid: next((f"{b.name} — Năm {b.year} ({b.record_count} hồ sơ)" for b in batches if b.id == bid), bid),
+            format_func=lambda bid: next(
+                (
+                    f"{b.name} — Năm {b.year} ({b.record_count} hồ sơ)" + (" [Đang mở]" if b.is_active else "")
+                    for b in batches
+                    if b.id == bid
+                ),
+                bid,
+            ),
         )
+        chosen_obj = next((b for b in batches if b.id == chosen_bid), batches[0])
+
+        c_name, c_yr, c_save, c_act, c_del = st.columns([1.4, 0.8, 0.9, 1.1, 0.9], vertical_alignment="bottom")
+        edit_name = c_name.text_input("Sửa tên đợt", value=chosen_obj.name, key=f"eb_n_{chosen_bid}")
+        edit_year = c_yr.number_input("Sửa năm", min_value=2020, max_value=2050, value=int(chosen_obj.year), step=1, key=f"eb_y_{chosen_bid}")
+        if c_save.button("Lưu sửa", use_container_width=True):
+            if edit_name.strip():
+                store.update_batch(chosen_bid, edit_name.strip(), int(edit_year))
+                st.success("Đã cập nhật tên Đợt & Năm.")
+                st.rerun()
         if c_act.button("Đặt làm đợt đang mở", type="primary", use_container_width=True):
             store.set_active_batch(chosen_bid)
             st.success("Đã chuyển đợt mặc định cho học viên nộp hồ sơ.")
@@ -576,6 +610,7 @@ def _render_tab_batches(store: HistoryStore) -> None:
                 st.rerun()
             else:
                 st.warning("Không thể xóa đợt đang có hồ sơ lưu trữ.")
+        st.markdown("</div>", unsafe_allow_html=True)
 
 
 def _render_tab_system() -> None:
